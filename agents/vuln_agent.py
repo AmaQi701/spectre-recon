@@ -1,0 +1,1160 @@
+import base64
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import urllib.parse
+from pathlib import Path
+import requests
+
+from core.advisory_kb import extract_cpe_inventory, match_version_advisories
+from core.database import DatabaseManager
+from core.http_engine import RateLimitedHttpEngine
+from core.plugin_runner import PhaseOrchestrator, QoD, ScanContextKB, ScanPhase
+
+
+class VulnAssessmentSuperAgent:
+    """
+    2-SuperAgent: Vulnerability Assessment & SAST Auditor.
+    1. HTTP Security Headers, CORS, TLS va Cookie bayroqlarini audit qiladi.
+    2. Topilgan endpoint va parametrlarni IDOR, SSRF, Injection va Business Logic bo'yicha saralaydi.
+    3. JS DOM Sink va API hujjatlaridagi xavflarni tahlil qiladi.
+    4. White-box (SAST): Loyiha kodidagi xavfli funksiyalarni qatorigacha topadi.
+    5. JWT Token strukturasini tekshiradi.
+    """
+
+    SAST_RULES = [
+        {
+            "title": "Potential SQL Injection (Raw Query Concatenation)",
+            "category": "Injection (SAST)",
+            "severity": "High",
+            "cvss": 8.6,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:L",
+            "cwe": "CWE-89",
+            "owasp": "A03:2021 - Injection",
+            "pattern": re.compile(r"""(?i)(execute|query|raw)\s*\(\s*f?['"`]\s*(SELECT|INSERT|UPDATE|DELETE).*(\{|\+|\%s|\$[a-zA-Z_])"""),
+            "remediation": "Parametrlangan so'rovlar (Prepared Statements / ORM parameter binding) ishlating.",
+        },
+        {
+            "title": "Potential OS Command Injection Sink",
+            "category": "RCE / Command Injection (SAST)",
+            "severity": "Critical",
+            "cvss": 9.8,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "cwe": "CWE-78",
+            "owasp": "A03:2021 - Injection",
+            "pattern": re.compile(r"""(?i)(os\.system|subprocess\.(?:popen|call|run).*shell\s*=\s*True|exec\s*\(|shell_exec\s*\(|child_process\.exec)"""),
+            "remediation": "shell=True ishlatmang; foydalanuvchi kiritmasini argumentlar ro'yxati sifatida uzating va oq ro'yxat (allowlist) bilan tekshiring.",
+        },
+        {
+            "title": "Unsafe Deserialization / Code Eval Sink",
+            "category": "Insecure Deserialization (SAST)",
+            "severity": "High",
+            "cvss": 8.8,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:L",
+            "cwe": "CWE-502",
+            "owasp": "A08:2021 - Software and Data Integrity Failures",
+            "pattern": re.compile(r"""(?i)(pickle\.loads|yaml\.load\s*\([^,)]*\)|unserialize\s*\(|eval\s*\()"""),
+            "remediation": "yaml.safe_load() yoki JSON formatidan foydalaning; ishonchsiz ma'lumotlarda eval/pickle ishlatmang.",
+        },
+        {
+            "title": "Hardcoded Credential or Secret Key in Source",
+            "category": "Cryptographic / Secret Exposure (SAST)",
+            "severity": "High",
+            "cvss": 7.5,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+            "cwe": "CWE-798",
+            "owasp": "A07:2021 - Identification and Authentication Failures",
+            "pattern": re.compile(r"""(?i)(api_key|secret_key|jwt_secret|password|private_key)\s*=\s*['"][a-zA-Z0-9_\-\.!@#\$%\^&\*]{10,}['"]"""),
+            "remediation": "Maxfiy kalitlarni kod ichida emas, Environment Variables (.env / Vault) orqali yuklang.",
+        },
+        {
+            "title": "Potential Server-Side Request Forgery (SSRF) Sink",
+            "category": "SSRF (SAST)",
+            "severity": "High",
+            "cvss": 8.2,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:N",
+            "cwe": "CWE-918",
+            "owasp": "A10:2021 - Server-Side Request Forgery",
+            "pattern": re.compile(r"""(?i)(requests\.(?:get|post|request)|urllib\.request\.urlopen|curl_exec|file_get_contents|http\.Get)\s*\(\s*(?:request\.|req\.|\$_(?:GET|POST|REQUEST)|params\[)"""),
+            "remediation": "Foydalanuvchi kiritgan URL manzillarini oq ro'yxat (allowlist) bilan tekshiring va ichki IP (127.0.0.1, 169.254.169.254, RFC1918) manzillarni bloklang.",
+        },
+        {
+            "title": "Potential Local File Inclusion / Path Traversal Sink",
+            "category": "LFI / Path Traversal (SAST)",
+            "severity": "High",
+            "cvss": 7.8,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+            "cwe": "CWE-22",
+            "owasp": "A01:2021 - Broken Access Control",
+            "pattern": re.compile(r"""(?i)(send_file|open|include|require|include_once|require_once|readFileSync)\s*\(\s*.*(?:request\.|req\.|\$_(?:GET|POST|REQUEST))"""),
+            "remediation": "Fayl yo'llarini os.path.basename() yoki realpath() orqali asosiy katalog ichida ekanligini tekshiring.",
+        },
+        {
+            "title": "Server-Side Template Injection (SSTI) Sink",
+            "category": "Injection / SSTI (SAST)",
+            "severity": "Critical",
+            "cvss": 9.3,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            "cwe": "CWE-1336",
+            "owasp": "A03:2021 - Injection",
+            "pattern": re.compile(r"""(?i)(render_template_string|Template\s*\(\s*(?:request\.|req\.)|Twig_Loader_String)"""),
+            "remediation": "Foydalanuvchi kiritmasini shablon kodi sifatida kompilatsiya qilmang; statik shablon fayllariga kontekst o'zgaruvchisi sifatida uzating.",
+        },
+        {
+            "title": "Weak Cryptographic Hash Algorithm (MD5 / SHA1) for Security",
+            "category": "Cryptographic Failure (SAST)",
+            "severity": "Medium",
+            "cvss": 5.3,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+            "cwe": "CWE-328",
+            "owasp": "A02:2021 - Cryptographic Failures",
+            "pattern": re.compile(r"""(?i)(hashlib\.(?:md5|sha1)\s*\(|md5\s*\(\s*\$_(?:POST|GET|REQUEST)|sha1\s*\(\s*\$_)"""),
+            "remediation": "Parollar uchun Argon2id yoki bcrypt, xeshlar uchun SHA-256 / SHA-3 ishlating.",
+        },
+        {
+            "title": "DOM-Based XSS Sink in Source Code (innerHTML / dangerouslySetInnerHTML)",
+            "category": "Cross-Site Scripting (SAST)",
+            "severity": "High",
+            "cvss": 7.5,
+            "vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+            "cwe": "CWE-79",
+            "owasp": "A03:2021 - Injection",
+            "pattern": re.compile(r"""(?i)(\.innerHTML\s*=|\.outerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\(|v-html\s*=)"""),
+            "remediation": "innerHTML o'rniga textContent ishlating yoki DOMPurify orqali HTML kiritmani sanitizatsiya qiling.",
+        },
+    ]
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "SPECTRE-VulnAgent/13.0"})
+        self.http_engine = RateLimitedHttpEngine(self.session, max_rps_per_host=10.0, fail_threshold=4)
+        self.role_a_headers: dict[str, str] = {}
+        self.role_b_headers: dict[str, str] = {}
+
+    @staticmethod
+    def _parse_auth_header(raw_auth: str) -> dict[str, str]:
+        s = (raw_auth or "").strip()
+        if not s:
+            return {}
+        if ":" in s:
+            k, v = s.split(":", 1)
+            return {k.strip(): v.strip()}
+        return {"Cookie": s}
+
+    def configure_context(self, primary_auth: str = "", secondary_auth: str = "", proxy_url: str = "") -> None:
+        self.role_a_headers = self._parse_auth_header(primary_auth)
+        self.role_b_headers = self._parse_auth_header(secondary_auth)
+        self.session.proxies.clear()
+        if proxy_url.strip():
+            self.session.proxies.update({"http": proxy_url.strip(), "https": proxy_url.strip()})
+
+    def audit_jwt_token(self, token: str) -> dict:
+        parts = token.strip().split(".")
+        if len(parts) < 2:
+            return {"valid": False, "error": "Noto'g'ri JWT format"}
+        def _b64_dec(s: str) -> dict:
+            pad = "=" * ((4 - len(s) % 4) % 4)
+            return json.loads(base64.urlsafe_b64decode(s + pad).decode("utf-8", errors="ignore"))
+        try:
+            header = _b64_dec(parts[0])
+            payload = _b64_dec(parts[1])
+            issues = []
+            alg = str(header.get("alg", "")).lower()
+            if alg in ("none", ""):
+                issues.append("CRITICAL: 'alg: none' ruxsat etilgan bo'lishi mumkin (Authentication Bypass xavfi).")
+            if alg in ("hs256", "hs384", "hs512"):
+                issues.append("MEDIUM: Simmetrik HMAC algoritmi ('" + alg.upper() + "') ishlatilgan — zaif JWT secret kalitga sezgir.")
+            if "exp" not in payload:
+                issues.append("MEDIUM: Token muddati ('exp' claim) belgilanmagan — token doimiy amal qilishi mumkin.")
+            if any(k in str(payload).lower() for k in ("password", "secret", "ssn", "private")):
+                issues.append("HIGH: JWT payload ichida sezgir ma'lumotlar ochiq (Base64) saqlangan.")
+            if "jku" in header or "x5u" in header or "kid" in header:
+                issues.append("INFO/HIGH: Headerda 'kid'/'jku'/'x5u' mavjud — Path Traversal yoki SSRF/Key Injection tekshiruvi tavsiya etiladi.")
+            return {"valid": True, "header": header, "payload": payload, "issues": issues}
+        except Exception as e:
+            return {"valid": False, "error": str(e)}
+
+    def _audit_http_services(self, project_id: int, http_services: list[dict], log_fn):
+        seen_header_sigs: set[tuple[str, str]] = set()
+        missing_header_items: list[tuple[str, list[str]]] = []
+        seen_cookie_names: set[str] = set()
+        seen_cors_templates: set[tuple[str, str, int]] = set()
+        cors_dead_hosts: set[str] = set()
+        for svc in http_services:
+            url = svc["url"]
+            scode = int(svc.get("status_code") or 0)
+            sec = json.loads(svc.get("security_headers_json") or "{}")
+            cookies = json.loads(svc.get("cookies_json") or "[]")
+
+            acao = sec.get("Access-Control-Allow-Origin", "")
+            acac = sec.get("Access-Control-Allow-Credentials", "").lower()
+            if acao == "*" and acac == "true":
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (VulnAudit)", "Critical CORS Misconfiguration (Wildcard + Credentials)",
+                    "CORS / Access Control", "High", 8.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N",
+                    "CWE-942", "A05:2021 - Security Misconfiguration", url,
+                    f"Access-Control-Allow-Origin: {acao} | Allow-Credentials: {acac}",
+                    "Server barcha tashqi domenlarga autentifikatsiya ma'lumotlari bilan so'rov yuborishga ruxsat bermoqda.",
+                    "Access-Control-Allow-Origin qiymatini faqat ishonchli domenlar oq ro'yxati bilan cheklang.",
+                    confidence=QoD.HEADER_CONFIG,
+                )
+            elif acao == "*" and ("cors_star", svc.get("server", "")) not in seen_header_sigs:
+                seen_header_sigs.add(("cors_star", svc.get("server", "")))
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (VulnAudit)", "Permissive CORS Policy (Access-Control-Allow-Origin: *)",
+                    "Security Misconfiguration", "Low", 3.7, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                    "CWE-942", "A05:2021 - Security Misconfiguration", url,
+                    "Header: Access-Control-Allow-Origin: *",
+                    "Barcha tashqi originlar uchun javoblarni o'qish ruxsat etilgan.",
+                    "Agar API ommaviy bo'lmasa, ruxsat berilgan originlarni qat'iy belgilang.",
+                    confidence=QoD.HEADER_CONFIG,
+                )
+
+            if scode in (301, 302, 303, 307, 308):
+                continue
+
+            # Active Dynamic Origin Reflection Probe (deduplicated across identical vhost templates)
+            host_only = re.sub(r"^https?://", "", url).split("/")[0].split(":")[0].lower()
+            cors_tpl = (str(svc.get("server") or ""), str(svc.get("title") or "")[:50], int(svc.get("content_length") or 0) // 2048)
+            if cors_tpl not in seen_cors_templates and host_only not in cors_dead_hosts and not self.http_engine.is_host_dead(url):
+                seen_cors_templates.add(cors_tpl)
+                try:
+                    r_cors = self.http_engine.request(
+                        "GET", url, headers={"Origin": "https://cors-check.example.org"}, timeout=(2.5, 3.5), allow_redirects=False
+                    )
+                    ref_acao = r_cors.headers.get("Access-Control-Allow-Origin", "")
+                    ref_acac = r_cors.headers.get("Access-Control-Allow-Credentials", "").lower()
+                    if ref_acao == "https://cors-check.example.org":
+                        sev_c = "Critical" if ref_acac == "true" else "Medium"
+                        cvss_c = 8.8 if ref_acac == "true" else 5.3
+                        self.db.upsert_finding(
+                            project_id, "Agent-2 (Active-CORS)", f"[CONFIRMED] Arbitrary CORS Origin Reflection ({url})",
+                            "CORS Origin Reflection", sev_c, cvss_c, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:L/A:N",
+                            "CWE-942", "A05:2021 - Security Misconfiguration", url,
+                            f"Sent Origin: https://cors-check.example.org -> Reflected ACAO: {ref_acao} | ACAC: {ref_acac}",
+                            "Server har qanday tashqi Origin sarlavhasini Access-Control-Allow-Origin ichida aks ettirmoqda.",
+                            "Origin sarlavhasini avtomatik aks ettirmang; qat'iy oq ro'yxat (allowlist) tekshiruvini o'rnating.",
+                            confidence=QoD.ACTIVE_VERIFIED,
+                        )
+                except requests.exceptions.RequestException:
+                    cors_dead_hosts.add(host_only)
+                except Exception:
+                    pass
+
+            missing_headers = [
+                h for h in ("Strict-Transport-Security", "Content-Security-Policy", "X-Frame-Options", "X-Content-Type-Options")
+                if not sec.get(h)
+            ]
+            hdr_sig = (svc.get("server", ""), ",".join(missing_headers))
+            if missing_headers and hdr_sig not in seen_header_sigs:
+                seen_header_sigs.add(hdr_sig)
+                missing_header_items.append((url, missing_headers))
+
+            csrf_ck_tokens = ("xsrf-token", "csrftoken", "_csrf", "csrf_token", "csrf-token", "antiforgery")
+            is_https = url.lower().startswith("https://")
+            for ck in cookies:
+                ck_name = str(ck.get("name") or "session")
+                is_csrf_ck = any(ct in ck_name.lower() for ct in csrf_ck_tokens)
+                needs_flag = (is_https and not ck.get("secure")) if is_csrf_ck else (not ck.get("httponly") or (is_https and not ck.get("secure")))
+                if needs_flag and ck_name not in seen_cookie_names:
+                    seen_cookie_names.add(ck_name)
+                    self.db.upsert_finding(
+                        project_id, "Agent-2 (VulnAudit)", f"Insecure Cookie Flags ({ck_name})",
+                        "Session Management", "Medium", 5.3, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N",
+                        "CWE-614", "A07:2021 - Identification and Authentication Failures", url,
+                        f"Cookie: {ck.get('raw', '')}",
+                        "Session cookie'da HttpOnly yoki Secure bayrog'i o'rnatilmagan.",
+                        "Set-Cookie headeriga 'HttpOnly; Secure; SameSite=Strict' atributlarini qo'shing.",
+                        confidence=QoD.HEADER_CONFIG,
+                    )
+
+            # Server Version Disclosure (deduplicated per server string)
+            srv = svc.get("server", "")
+            if srv and re.search(r"\d+\.\d+", srv) and ("srv_disc", srv) not in seen_header_sigs:
+                seen_header_sigs.add(("srv_disc", srv))
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (VulnAudit)", f"Web Server Version Information Disclosure ({srv})",
+                    "Information Disclosure", "Low", 3.1, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                    "CWE-200", "A05:2021 - Security Misconfiguration", url,
+                    f"Server Header: {srv}",
+                    "Veb-server o'zining aniq versiyasini HTTP javob headerida oshkor qilmoqda.",
+                    "Nginx da 'server_tokens off;' yoki Apache da 'ServerTokens Prod' sozlamasini yoqing.",
+                    confidence=QoD.HEADER_CONFIG,
+                )
+
+        if missing_header_items:
+            first_u, first_mh = missing_header_items[0]
+            if len(missing_header_items) == 1:
+                mh_title = "Missing HTTP Security Hardening Headers"
+                mh_ev = f"Yetishmayotgan headerlar: {', '.join(first_mh)}"
+            else:
+                mh_title = f"Missing HTTP Security Hardening Headers ({len(missing_header_items)} Service Profiles)"
+                mh_ev = " | ".join(
+                    f"{urllib.parse.urlparse(u_i).netloc or u_i}: {', '.join(mh_i)}"
+                    for u_i, mh_i in missing_header_items[:6]
+                )
+            self.db.upsert_finding(
+                project_id, "Agent-2 (VulnAudit)", mh_title,
+                "Security Misconfiguration", "Low", 3.1, "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N",
+                "CWE-693", "A05:2021 - Security Misconfiguration", first_u,
+                mh_ev,
+                "Veb-server javobida himoya headerlari (CSP, HSTS, XFO, XCTO) sozlanmagan.",
+                "Nginx/Apache yoki ilova darajasida HSTS, CSP, X-Frame-Options: DENY va X-Content-Type-Options: nosniff qo'shing.",
+                confidence=QoD.HEADER_CONFIG,
+            )
+        log_fn(f"  [+] {len(http_services)} ta HTTP servis, Server versiyalari va Active CORS Reflection tekshirildi.")
+
+    def _audit_open_ports(self, project_id: int, ports: list[dict], log_fn, domains: list[dict] | None = None):
+        non_cdn_dom_ip: dict[str, str] = {}
+        ip_to_primary_dom: dict[str, str] = {}
+        for d in (domains or []):
+            dom = str(d.get("domain") or "").strip().lower()
+            dip = str(d.get("ip") or "").strip()
+            if dom and dip:
+                ip_to_primary_dom.setdefault(dip, dom)
+                if not d.get("cdn_waf"):
+                    non_cdn_dom_ip[dom] = dip
+
+        data_store_ports = {3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis", 11211: "Memcached", 27017: "MongoDB", 9200: "Elasticsearch"}
+        seen_port_checks: set[tuple[str, str, int, str]] = set()
+
+        def _mark(target_k: str, proto_s: str, p_num: int, check_id: str) -> bool:
+            key = (target_k, proto_s, p_num, check_id)
+            if key in seen_port_checks:
+                return False
+            seen_port_checks.add(key)
+            return True
+
+        for pt in ports:
+            pnum = int(pt.get("port") or 0)
+            proto = str(pt.get("protocol") or "tcp").lower()
+            raw_h = str(pt.get("host") or pt.get("ip") or "").strip().lower()
+            pt_ip = str(pt.get("ip") or "").strip()
+            if not raw_h or pnum <= 0:
+                continue
+            dedup_k = non_cdn_dom_ip.get(raw_h, "") or pt_ip or ip_to_primary_dom.get(raw_h, raw_h)
+            disp_host = ip_to_primary_dom.get(raw_h, raw_h)
+            b_full = " ".join(x for x in (str(pt.get("service") or ""), str(pt.get("version") or ""), str(pt.get("banner") or "")) if x).strip()
+            b_low = b_full.lower()
+
+            if proto == "udp" and pnum == 161:
+                if _mark(dedup_k, proto, pnum, "udp_snmp"):
+                    self.db.upsert_finding(
+                        project_id, "Agent-2 (ProtocolAudit)", f"Exposed UDP SNMP Management Service ({disp_host}:161/udp)",
+                        "Network Exposure", "High", 7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                        "CWE-284", "A05:2021 - Security Misconfiguration", f"{disp_host}:161/udp",
+                        f"Port 161/udp open | Info: {b_full[:160]}",
+                        "UDP 161 (SNMP) monitoring xizmati tashqi tarmoq uchun ochiq qoldirilgan.",
+                        "SNMP portini tashqi interfeysdan Firewall orqali yoping va SNMPv3 autentifikatsiyasiga o'ting.",
+                        confidence=QoD.PROTOCOL_VERIFIED,
+                    )
+            elif pnum in (22, 1022):
+                if _mark(dedup_k, proto, pnum, "ssh_exposed"):
+                    self.db.upsert_finding(
+                        project_id, "Agent-2 (NetworkAudit)", f"Publicly Exposed SSH Service ({disp_host}:{pnum})",
+                        "Network Exposure", "Low", 3.7, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                        "CWE-284", "A05:2021 - Security Misconfiguration", f"{disp_host}:{pnum}",
+                        f"Port {pnum}/{proto} open | Service: {b_full[:160]}",
+                        "SSH boshqaruv porti tashqi internet uchun ochiq qoldirilgan.",
+                        "SSH portini faqat VPN yoki Firewall allowlist uchun oching va PasswordAuthentication ni o'chiring.",
+                        confidence=QoD.HEADER_CONFIG,
+                    )
+                weak_ssh = ("ssh-1.99", "ssh-1.5", "arcfour", "diffie-hellman-group1-sha1", "diffie-hellman-group14-sha1", "ssh-dss", "3des-cbc", "hmac-md5")
+                if any(wk in b_low for wk in weak_ssh) and _mark(dedup_k, proto, pnum, "ssh_weak_algo"):
+                    self.db.upsert_finding(
+                        project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] Weak / Legacy SSH Protocol or Algorithm ({disp_host}:{pnum})",
+                        "Cryptographic Failure", "Medium", 5.9, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                        "CWE-327", "A02:2021 - Cryptographic Failures", f"{disp_host}:{pnum}",
+                        f"SSH Banner / Negotiated Info: {b_full[:160]}",
+                        "SSH xizmatida eskirgan protokol yoki zaif shifrlash algoritmi yoqilgan.",
+                        "sshd_config ichida zamonaviy Curve25519 KEX va ChaCha20-Poly1305 / AES-GCM shifrlarini qoldiring.",
+                        confidence=QoD.PROTOCOL_VERIFIED,
+                    )
+            elif pnum in data_store_ports:
+                self._audit_data_store_port(project_id, data_store_ports[pnum], pnum, proto, dedup_k, disp_host, b_full, b_low, _mark)
+            else:
+                self._audit_legacy_and_infra_port(project_id, pnum, proto, dedup_k, disp_host, b_full, b_low, _mark)
+
+    def _audit_data_store_port(self, project_id: int, ds_name: str, pnum: int, proto: str, dedup_k: str, disp_host: str, b_full: str, b_low: str, _mark):
+        unauth_markers = ("redis_version:", '"cluster_name"', "stat pid", "mongodb server information", "authentication: disabled")
+        if any(um in b_low for um in unauth_markers):
+            if _mark(dedup_k, proto, pnum, "ds_unauth"):
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] Unauthenticated Backend Data Store Access ({ds_name} on {disp_host}:{pnum})",
+                    "Database / Cache Exposure", "Critical", 9.4, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+                    "CWE-306", "A05:2021 - Security Misconfiguration", f"{disp_host}:{pnum}",
+                    f"Port {pnum}/{proto} ({ds_name}) unauthenticated metadata: {b_full[:160]}",
+                    f"{ds_name} ma'lumotlar ombori autentifikatsiyasiz tizim ma'lumotlarini qaytarmoqda.",
+                    f"{ds_name} xizmatida kuchli parol/ACL yoqing va portni faqat `127.0.0.1` / ichki VPC ga bog'lang.",
+                    confidence=QoD.ACTIVE_VERIFIED,
+                )
+        elif _mark(dedup_k, proto, pnum, "ds_exposed"):
+            self.db.upsert_finding(
+                project_id, "Agent-2 (ProtocolAudit)", f"Exposed Backend Data Store Port ({ds_name} on {disp_host}:{pnum})",
+                "Database / Cache Exposure", "High", 8.2, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+                "CWE-284", "A05:2021 - Security Misconfiguration", f"{disp_host}:{pnum}",
+                f"Port {pnum}/{proto} ({ds_name}) open | Banner: {b_full[:160]}",
+                f"{ds_name} ma'lumotlar ombori porti tashqi tarmoq interfeysida ochiq qoldirilgan.",
+                f"{ds_name} xizmatini `127.0.0.1` / ichki VPC ga bog'lang, kuchli autentifikatsiya va TLS yoqing.",
+                confidence=QoD.PROTOCOL_VERIFIED,
+            )
+
+
+    def _audit_legacy_and_infra_port(self, project_id: int, pnum: int, proto: str, dedup_k: str, disp_host: str, b_full: str, b_low: str, _mark):
+        legacy_cleartext_ports = {21: "FTP", 23: "Telnet", 873: "Rsync"}
+        if pnum in legacy_cleartext_ports:
+            pr_name = legacy_cleartext_ports[pnum]
+            if pnum == 21 and ("anonymous ftp login allowed" in b_low or ("ftp-anon" in b_low and "allowed" in b_low) or "230 anonymous" in b_low):
+                if _mark(dedup_k, proto, pnum, "ftp_anon"):
+                    self.db.upsert_finding(
+                        project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] Anonymous FTP Access Enabled ({disp_host}:21)",
+                        "Authentication Bypass", "High", 8.2, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+                        "CWE-287", "A07:2021 - Identification and Authentication Failures", f"{disp_host}:21",
+                        f"FTP Banner / NSE: {b_full[:160]}",
+                        "FTP serverda parolsiz anonim kirish (Anonymous Login) yoqib qo'yilgan.",
+                        "FTP konfiguratsiyasida `anonymous_enable=NO` o'rnating va SFTP ga o'ting.",
+                        confidence=QoD.ACTIVE_VERIFIED,
+                    )
+            if _mark(dedup_k, proto, pnum, "cleartext_legacy"):
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (ProtocolAudit)", f"Cleartext Legacy Service Exposed ({pr_name} on {disp_host}:{pnum})",
+                    "Cleartext Transmission / Network Exposure", "High", 7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                    "CWE-319", "A02:2021 - Cryptographic Failures", f"{disp_host}:{pnum}",
+                    f"Port {pnum}/{proto} ({pr_name}) open | Banner: {b_full[:160]}",
+                    f"Shifrlanmagan {pr_name} protokoli tashqi tarmoq uchun ochiq qoldirilgan.",
+                    f"{pr_name} o'rniga SFTP/SSH ishlating va portni tashqi interfeysdan Firewall orqali yoping.",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+        elif pnum in (25, 465, 587):
+            if pnum in (25, 587) and ("open relay" in b_low or ("vrfy" in b_low and "250 " in b_low)) and _mark(dedup_k, proto, pnum, "smtp_relay_vrfy"):
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] Permissive SMTP VRFY / Relay Configuration ({disp_host}:{pnum})",
+                    "SMTP Misconfiguration", "High", 7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:H/A:N",
+                    "CWE-200", "A05:2021 - Security Misconfiguration", f"{disp_host}:{pnum}",
+                    f"SMTP Info: {b_full[:160]}",
+                    "Pochta serverida VRFY foydalanuvchi tekshiruvi yoki ochiq relay konfiguratsiyasi aniqlandi.",
+                    "Postfix/Exim da `disable_vrfy_command = yes` va qat'iy `mynetworks` cheklovini o'rnating.",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+            if pnum in (25, 587) and ("auth plain" in b_low or "auth login" in b_low) and "starttls" not in b_low and _mark(dedup_k, proto, pnum, "smtp_no_starttls"):
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] SMTP Cleartext Auth Advertised Without STARTTLS ({disp_host}:{pnum})",
+                    "Cleartext Transmission", "Medium", 6.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                    "CWE-319", "A02:2021 - Cryptographic Failures", f"{disp_host}:{pnum}",
+                    f"SMTP Capabilities: {b_full[:160]}",
+                    "SMTP serveri STARTTLS shifrlashsiz ochiq matnda AUTH PLAIN/LOGIN e'lon qilmoqda.",
+                    "`smtpd_tls_auth_only = yes` sozlamasini yoqing.",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+        elif pnum == 53 and ("axfr" in b_low or "recursion enabled" in b_low or "open resolver" in b_low) and _mark(dedup_k, proto, pnum, "dns_posture"):
+            self.db.upsert_finding(
+                project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] Permissive DNS Zone Transfer / Open Recursion ({disp_host}:53/{proto})",
+                "DNS Misconfiguration", "High", 7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                "CWE-200", "A05:2021 - Security Misconfiguration", f"{disp_host}:53/{proto}",
+                f"DNS Service Info: {b_full[:160]}",
+                "DNS xizmatida ochiq rekursiya yoki ruxsatsiz zona uzatish (AXFR) belgisi aniqlandi.",
+                "`allow-recursion` va `allow-transfer` ro'yxatlarini faqat ichki/ikkilamchi serverlar bilan cheklang.",
+                confidence=QoD.PROTOCOL_VERIFIED,
+            )
+        elif pnum in (137, 139, 445, 3389, 5900):
+            if _mark(dedup_k, proto, pnum, "mgmt_smb_exposed"):
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (NetworkAudit)", f"Exposed Critical Management / SMB Port ({disp_host}:{pnum})",
+                    "Network Exposure", "High", 7.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                    "CWE-284", "A05:2021 - Security Misconfiguration", f"{disp_host}:{pnum}",
+                    f"Port {pnum}/{proto} open | Service: {b_full[:160]}",
+                    "SMB/RDP/VNC boshqaruv porti tashqi internet uchun ochiq qoldirilgan.",
+                    "Ushbu portni tashqi interfeysdan Firewall orqali yoping (faqat VPN orqali ruxsat bering).",
+                    confidence=QoD.HEADER_CONFIG,
+                )
+            if pnum in (139, 445) and any(sk in b_low for sk in ("signing:false", "message signing enabled but not required", "smbv1", "nt lm 0.12")) and _mark(dedup_k, proto, pnum, "smb_signing_weak"):
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (ProtocolAudit)", f"[CONFIRMED] SMB Signing Not Required or Legacy SMBv1 ({disp_host}:{pnum})",
+                    "Network Protocol Misconfiguration", "Medium", 6.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",
+                    "CWE-300", "A05:2021 - Security Misconfiguration", f"{disp_host}:{pnum}",
+                    f"SMB Protocol Info: {b_full[:160]}",
+                    "SMB xizmatida raqamli imzo (Signing) majburiy emas yoki eskirgan SMBv1 yoqilgan.",
+                    "`server signing = mandatory` o'rnating va SMBv1 protokolini o'chiring.",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+
+    def _audit_version_cve_advisories(
+        self,
+        project_id: int,
+        http_services: list[dict],
+        ports: list[dict],
+        log_fn,
+        domains: list[dict] | None = None,
+        kb: ScanContextKB | None = None,
+    ):
+        non_cdn_dom_ip: dict[str, str] = {}
+        ip_to_primary_dom: dict[str, str] = {}
+        for d in (domains or []):
+            dom = str(d.get("domain") or "").strip().lower()
+            dip = str(d.get("ip") or "").strip()
+            if dom and dip:
+                ip_to_primary_dom.setdefault(dip, dom)
+                if not d.get("cdn_waf"):
+                    non_cdn_dom_ip[dom] = dip
+
+        distro_re = re.compile(r"\b(?:ubuntu|debian|deb1[0-3]|rhel|centos|rocky|almalinux|el[7-9])\b", re.I)
+        distro_hosts: set[str] = set()
+        for pt in ports:
+            raw_h = str(pt.get("host") or pt.get("ip") or "").lower()
+            pt_ip = str(pt.get("ip") or "").strip()
+            dh = non_cdn_dom_ip.get(raw_h, "") or pt_ip or ip_to_primary_dom.get(raw_h, raw_h)
+            blob_p = f"{pt.get('version', '')} {pt.get('banner', '')}"
+            if dh and distro_re.search(blob_p):
+                distro_hosts.add(dh)
+
+        grouped: dict[tuple[str, str], dict] = {}
+
+        for svc in http_services:
+            url = svc.get("url", "")
+            raw_h = (urllib.parse.urlparse(url).hostname or url).lower()
+            origin_ip = non_cdn_dom_ip.get(raw_h, "")
+            dedup_host = origin_ip or ip_to_primary_dom.get(raw_h, raw_h)
+            hdrs_l = {str(k).lower(): str(v) for k, v in json.loads(svc.get("headers_json") or "{}").items()}
+            segments = [
+                str(svc.get("server") or ""),
+                hdrs_l.get("x-powered-by", ""),
+                hdrs_l.get("x-generator", ""),
+                hdrs_l.get("x-aspnet-version", ""),
+                hdrs_l.get("via", ""),
+                *[str(t) for t in json.loads(svc.get("tech_stack") or "[]")],
+            ]
+            combined = "\n".join(x for x in segments if x)
+            if kb is not None:
+                for cpe_item in extract_cpe_inventory(combined):
+                    kb.add_fact("CPE/inventory", cpe_item)
+            for adv in match_version_advisories(combined):
+                sig = (dedup_host, adv["cve"])
+                if sig not in grouped:
+                    grouped[sig] = {"adv": adv, "primary_asset": url, "vhosts": [raw_h], "banner": combined.replace("\n", " | ")[:120], "is_port": False}
+                elif raw_h not in grouped[sig]["vhosts"]:
+                    grouped[sig]["vhosts"].append(raw_h)
+
+        for pt in ports:
+            raw_h = str(pt.get("host") or pt.get("ip") or "").lower()
+            pt_ip = str(pt.get("ip") or "").strip()
+            dedup_host = non_cdn_dom_ip.get(raw_h, "") or pt_ip or ip_to_primary_dom.get(raw_h, raw_h)
+            disp_host = ip_to_primary_dom.get(raw_h, raw_h)
+            pnum = int(pt.get("port") or 0)
+            combined = "\n".join(x for x in (str(pt.get("service") or ""), str(pt.get("version") or ""), str(pt.get("banner") or "")) if x)
+            if kb is not None:
+                for cpe_item in extract_cpe_inventory(combined):
+                    kb.add_fact("CPE/inventory", cpe_item)
+            for adv in match_version_advisories(combined):
+                sig = (dedup_host, adv["cve"])
+                if sig not in grouped:
+                    grouped[sig] = {"adv": adv, "primary_asset": f"{disp_host}:{pnum}", "vhosts": [disp_host], "banner": combined.replace("\n", " | ")[:120], "is_port": True}
+                elif disp_host not in grouped[sig]["vhosts"]:
+                    grouped[sig]["vhosts"].append(disp_host)
+
+        cve_counts: dict[str, int] = {}
+        for (_, cve_id) in grouped.keys():
+            cve_counts[cve_id] = cve_counts.get(cve_id, 0) + 1
+
+        distro_pkg_prods = {"openssh", "exim", "apache_http_server", "nginx", "postfix", "dovecot", "proftpd", "vsftpd", "mariadb", "postgresql", "php"}
+        for (dedup_h, _), item in grouped.items():
+            adv = item["adv"]
+            vhosts = item["vhosts"]
+            if kb is not None:
+                kb.add_fact("CVE/detected", adv["cve"])
+            is_bp = bool(adv.get("distro_backport_likely")) or (dedup_h in distro_hosts and adv.get("product") in distro_pkg_prods)
+            bp_note = " [OS Distro Backport Possible — verify dpkg/rpm patch level]" if is_bp else ""
+            vh_note = f" | Shared Origin VHosts ({len(vhosts)}): {', '.join(vhosts[:6])}" if len(vhosts) > 1 else ""
+            conf_qod = QoD.HEURISTIC if is_bp else QoD.BANNER_CVE
+            src_lbl = "Tarmoq porti" if item["is_port"] else "HTTP servis"
+            host_sfx = f" ({vhosts[0]})" if cve_counts.get(adv["cve"], 0) > 1 and vhosts else ""
+            self.db.upsert_finding(
+                project_id, "Agent-2 (CVE-Engine)", f"{adv['title']}{host_sfx} [{adv['cve']}]",
+                "Vulnerable & Outdated Components", adv["severity"], adv["cvss"], adv["vector"],
+                adv["cwe"], adv["owasp"], item["primary_asset"],
+                f"CPE: {adv.get('cpe23', '')} | Detected: {adv['product']} {adv['detected_version']} (>= {adv['min']}, < {adv['max']}){bp_note}{vh_note} | Banner: {item['banner']}",
+                f"{src_lbl} bannerida eskirgan '{adv['product']} {adv['detected_version']}' versiyasi aniqlandi ({adv['cve']}).{bp_note}",
+                adv["remediation"],
+                confidence=conf_qod,
+            )
+        if grouped:
+            log_fn(f"  [CVE-ENGINE] Semantic Version & CPE 2.3 tahlili: {len(grouped)} ta unikal komponent / CVE tavsiyasi aniqlandi.")
+
+    def _audit_tls_and_cache_posture(self, project_id: int, http_services: list[dict], log_fn):
+        seen_tls: set[str] = set()
+        for svc in http_services:
+            url = svc.get("url", "")
+            host_k = (urllib.parse.urlparse(url).hostname or url).lower()
+            tls = json.loads(svc.get("tls_json") or "{}")
+            hdrs = {str(k).lower(): str(v) for k, v in json.loads(svc.get("headers_json") or "{}").items()}
+            proto_ver = str(tls.get("protocol") or tls.get("version") or "")
+            if proto_ver and any(lp in proto_ver.upper() for lp in ("SSL", "TLSV1.0", "TLSV1.1")) and host_k not in seen_tls:
+                seen_tls.add(host_k)
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (TLS-Audit)", f"[CONFIRMED] Deprecated TLS Protocol Negotiated ({proto_ver})",
+                    "Cryptographic Failure", "Medium", 6.5, "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:L/A:N",
+                    "CWE-326", "A02:2021 - Cryptographic Failures", url,
+                    f"Negotiated TLS Version: {proto_ver}",
+                    "Server eskirgan TLSv1.0/TLSv1.1 yoki SSL protokolini qo'llab-quvvatlamoqda.",
+                    "Faqat TLSv1.2 va TLSv1.3 protokollarini qoldiring (`ssl_protocols TLSv1.2 TLSv1.3;`).",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+            acao = hdrs.get("access-control-allow-origin", "")
+            vary = hdrs.get("vary", "")
+            if acao and acao != "*" and "origin" not in vary.lower():
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (Cache-Audit)", "Dynamic CORS Header Without 'Vary: Origin' Cache Isolation",
+                    "Cache & CORS Misconfiguration", "Medium", 5.3, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N",
+                    "CWE-525", "A05:2021 - Security Misconfiguration", url,
+                    f"Access-Control-Allow-Origin: {acao} | Vary: {vary or '(missing)'}",
+                    "Dinamik ACAO sarlavhasi qaytarilganda 'Vary: Origin' ko'rsatilmagan — kesh noto'g'ri Origin javobini saqlab qolishi mumkin.",
+                    "Dinamik CORS javoblariga har doim 'Vary: Origin' sarlavhasini qo'shing.",
+                    confidence=QoD.HEADER_CONFIG,
+                )
+
+
+
+    def _audit_endpoints_and_js(self, project_id: int, endpoints: list[dict], js_assets: list[dict], log_fn):
+        import urllib.parse
+
+        idor_by_host: dict[str, list[str]] = {}
+        ssrf_by_host: dict[str, list[str]] = {}
+        biz_by_host: dict[str, list[str]] = {}
+
+        for ep in endpoints:
+            tags = json.loads(ep.get("risk_tags_json") or "[]")
+            params = json.loads(ep.get("params_json") or "[]")
+            url = ep["url"]
+            host = urllib.parse.urlparse(url).hostname or url
+            entry_str = f"[{ep['method']}] {url}" + (f" (params: {', '.join(params[:5])})" if params else "")
+            if "IDOR_Candidate" in tags:
+                idor_by_host.setdefault(host, []).append(entry_str)
+            if "SSRF_or_Redirect_Candidate" in tags:
+                ssrf_by_host.setdefault(host, []).append(entry_str)
+            if "Business_Logic_Candidate" in tags:
+                biz_by_host.setdefault(host, []).append(entry_str)
+
+        for host, routes in idor_by_host.items():
+            self.db.upsert_finding(
+                project_id, "Agent-2 (ManualTestGuide)", f"High-Priority IDOR / BOLA Testing Points ({len(routes)} routes on {host})",
+                "Access Control (Manual Verification)", "Medium", 6.5, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+                "CWE-639", "A01:2021 - Broken Access Control", host,
+                " | ".join(routes[:10]),
+                "Ushbu endpointlar obyekt identifikatorini qabul qiladi — avtorizatsiya tekshiruvi yo'qligi IDOR/BOLA ga olib kelishi mumkin.",
+                "Har bir so'rovda foydalanuvchining obyektga egalik huquqini server tomonida tekshiring.",
+                confidence=QoD.HEURISTIC,
+            )
+        for host, routes in ssrf_by_host.items():
+            self.db.upsert_finding(
+                project_id, "Agent-2 (ManualTestGuide)", f"SSRF / Open Redirect Candidate Parameters ({len(routes)} routes on {host})",
+                "SSRF / Redirect (Manual Verification)", "High", 7.2, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:L/I:L/A:N",
+                "CWE-918", "A10:2021 - Server-Side Request Forgery", host,
+                " | ".join(routes[:10]),
+                "Tashqi manzil yoki yo'naltirish qabul qiluvchi parametrlar aniqlandi.",
+                "URL manzillarini oq ro'yxat asosida tekshiring va ichki IP diapazonlarini bloklang.",
+                confidence=QoD.HEURISTIC,
+            )
+        for host, routes in biz_by_host.items():
+            self.db.upsert_finding(
+                project_id, "Agent-2 (ManualTestGuide)", f"Business Logic / Mass Assignment Testing Points ({len(routes)} routes on {host})",
+                "Business Logic (Manual Verification)", "Medium", 6.3, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:H/A:N",
+                "CWE-840", "A04:2021 - Insecure Design", host,
+                " | ".join(routes[:10]),
+                "Narx, miqdor, chegirma yoki foydalanuvchi roli bilan bog'liq parametrlar aniqlandi.",
+                "Moliya va rolga oid qiymatlarni mijoz so'rovidan emas, faqat server bazasidan hisoblang.",
+                confidence=QoD.HEURISTIC,
+            )
+
+        sink_bundles: list[tuple[str, str, list[str]]] = []
+        secret_bundles: list[tuple[str, str, list[str]]] = []
+        seen_js_fnames: set[str] = set()
+        for js in js_assets:
+            js_u = str(js.get("js_url") or "")
+            fname = js_u.split("/")[-1].split("?")[0] or js_u
+            if fname in seen_js_fnames:
+                continue
+            seen_js_fnames.add(fname)
+            sinks = json.loads(js.get("sinks_json") or "[]")
+            secrets = json.loads(js.get("secrets_hints_json") or "[]")
+            if sinks:
+                sink_bundles.append((fname, js_u, sinks))
+            if secrets:
+                secret_bundles.append((fname, js_u, secrets))
+
+        if len(sink_bundles) == 1:
+            fname, js_u, sinks = sink_bundles[0]
+            self.db.upsert_finding(
+                project_id, "Agent-2 (JS-Auditor)", f"DOM XSS Sink in {fname}",
+                "Cross-Site Scripting (DOM Review)", "Medium", 6.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+                "CWE-79", "A03:2021 - Injection", js_u,
+                f"Topilgan xavfli DOM sinklar: {', '.join(sinks)}",
+                "JavaScript faylda ma'lumotlarni DOM ga xavfsiz tozalashsiz yozishi mumkin bo'lgan metodlar ishlatilgan.",
+                "innerHTML/document.write o'rniga textContent ishlating yoki DOMPurify orqali sanitizatsiya qiling.",
+                confidence=QoD.STATIC_SAST,
+            )
+        elif len(sink_bundles) > 1:
+            ev_parts = [f"{fn} ({', '.join(sk[:4])})" for fn, _, sk in sink_bundles[:10]]
+            self.db.upsert_finding(
+                project_id, "Agent-2 (JS-Auditor)", f"DOM XSS Sinks Identified Across {len(sink_bundles)} JS Bundles",
+                "Cross-Site Scripting (DOM Review)", "Medium", 6.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+                "CWE-79", "A03:2021 - Injection", sink_bundles[0][1],
+                f"Topilgan JS paketlar ({len(sink_bundles)}): {' | '.join(ev_parts)}",
+                "Bir nechta JavaScript paketlarda ma'lumotlarni DOM ga xavfsiz tozalashsiz yozishi mumkin bo'lgan metodlar aniqlandi.",
+                "innerHTML/document.write/dangerouslySetInnerHTML o'rniga textContent ishlating yoki DOMPurify orqali sanitizatsiya qiling.",
+                confidence=QoD.STATIC_SAST,
+            )
+
+        existing_sec_tokens: set[str] = set()
+        for ex_f in self.db.get_project_bundle(project_id).get("findings", []):
+            if "secret" in str(ex_f.get("category", "")).lower() or "api key" in str(ex_f.get("title", "")).lower():
+                for tok in re.findall(r"[A-Za-z0-9_\-]{20,}", str(ex_f.get("evidence", ""))):
+                    existing_sec_tokens.add(tok[:48])
+
+        filtered_secret_bundles = []
+        for fn, js_u, secrets in secret_bundles:
+            novel_s = [s for s in secrets if not any(tok[:48] in existing_sec_tokens for tok in re.findall(r"[A-Za-z0-9_\-]{20,}", str(s)))]
+            if novel_s:
+                filtered_secret_bundles.append((fn, js_u, novel_s))
+        secret_bundles = filtered_secret_bundles
+
+        if len(secret_bundles) == 1:
+            fname, js_u, secrets = secret_bundles[0]
+            self.db.upsert_finding(
+                project_id, "Agent-2 (JS-Auditor)", f"Sensitive Config / API Key Pattern in {fname}",
+                "Sensitive Data Exposure in JS", "Medium", 5.8, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+                "CWE-312", "A02:2021 - Cryptographic Failures", js_u,
+                f"Topilgan kalit/konfiguratsiya satrlari: {', '.join(secrets[:5])}",
+                "Mijozga yuklanadigan JS bundle ichida API baseURL, token yoki konfiguratsiya kalitlari aniqlandi.",
+                "JS bundle ichida maxfiy tokenlar yo'qligini tekshiring va ularni backend proksi orqali yashiring.",
+                confidence=QoD.STATIC_SAST,
+            )
+        elif len(secret_bundles) > 1:
+            ev_parts = [f"{fn} ({', '.join(sc[:3])})" for fn, _, sc in secret_bundles[:8]]
+            self.db.upsert_finding(
+                project_id, "Agent-2 (JS-Auditor)", f"Sensitive Config / API Key Patterns Across {len(secret_bundles)} JS Bundles",
+                "Sensitive Data Exposure in JS", "Medium", 5.8, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+                "CWE-312", "A02:2021 - Cryptographic Failures", secret_bundles[0][1],
+                f"Topilgan JS paketlar ({len(secret_bundles)}): {' | '.join(ev_parts)}",
+                "Mijozga yuklanadigan bir nechta JS bundle ichida API baseURL, token yoki konfiguratsiya kalitlari aniqlandi.",
+                "JS bundle ichida maxfiy tokenlar yo'qligini tekshiring va ularni backend proksi orqali yashiring.",
+                confidence=QoD.STATIC_SAST,
+            )
+
+
+    def _run_sast_scan(self, project_id: int, code_path_str: str, log_fn):
+        if not code_path_str:
+            return
+        root = Path(code_path_str)
+        if not root.exists():
+            log_fn(f"  [!] SAST: Ko'rsatilgan kod papkasi topilmadi ({code_path_str})")
+            return
+        log_fn(f"[SAST] White-box Source Code tahlili boshlandi: {root}")
+        exts = {".py", ".php", ".js", ".ts", ".tsx", ".jsx", ".vue", ".go", ".java", ".rb", ".env"}
+        files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in exts and "node_modules" not in str(p) and ".git" not in str(p)]
+        hits = 0
+        for fpath in files[:150]:
+            try:
+                lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                for idx, line in enumerate(lines, start=1):
+                    s_line = line.strip()
+                    if not s_line or len(s_line) > 900 or s_line.startswith(("//", "#", "/*", "*")):
+                        continue
+                    for rule in self.SAST_RULES:
+                        if rule["pattern"].search(line):
+                            self.db.upsert_finding(
+                                project_id, "Agent-2 (WhiteBox-SAST)", rule["title"],
+                                rule["category"], rule["severity"], rule["cvss"], rule["vector"],
+                                rule["cwe"], rule["owasp"], f"{fpath}:{idx}",
+                                f"Line {idx}: {line.strip()[:160]}",
+                                f"Kodning {idx}-qatorida xavfli konstruksiya aniqlandi.",
+                                rule["remediation"],
+                                confidence=QoD.STATIC_SAST,
+                            )
+                            hits += 1
+            except Exception:
+                pass
+        log_fn(f"  [+] SAST yakunlandi: {len(files[:150])} ta fayl tekshirildi, {hits} ta xavfli qator topildi.")
+
+    _DEBUG_TRACE_SIGNATURES: tuple[tuple[str, str, str], ...] = (
+        ("Python Stack Trace", "Traceback (most recent call last):", "Medium"),
+        ("Django DEBUG=True Mode", "You're seeing this error because you have <code>DEBUG = True", "High"),
+        ("Laravel Debug / Ignition", "Whoops, looks like something went wrong", "Medium"),
+        ("Spring Boot Whitelabel Error", "<h1>Whitelabel Error Page</h1>", "Low"),
+        ("PHP Uncaught Fatal Error", "Fatal error: Uncaught ", "Medium"),
+        ("Database Driver Error", "SQLSTATE[", "High"),
+    )
+
+    def _inspect_verbose_debug_trace(self, project_id: int, url: str, host_k: str, status_code: int, body_text: str, seen_debug: set[tuple[str, str]], log_fn) -> None:
+        if not body_text:
+            return
+        sample = body_text[:65536]
+        for label, marker, sev in self._DEBUG_TRACE_SIGNATURES:
+            if marker in sample and (host_k, label) not in seen_debug:
+                seen_debug.add((host_k, label))
+                cvss_v = 7.5 if sev == "High" else (5.3 if sev == "Medium" else 3.7)
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (Debug-Audit)", f"[CONFIRMED] Verbose {label} Disclosed ({host_k})",
+                    "Information Disclosure / Debug Mode", sev, cvss_v, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N",
+                    "CWE-209", "A05:2021 - Security Misconfiguration", url,
+                    f"HTTP {status_code} matched signature '{marker[:50]}' on {url}",
+                    f"Server javobida ochiq {label} ma'lumotlari foydalanuvchiga qaytarilmoqda.",
+                    "Production muhitida DEBUG rejimini o'chiring va ichki xatoliklarni umumiy xabar bilan yashiring.",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+                log_fn(f"  [CONFIRMED DEBUG TRACE] {url} -> {label}")
+
+    def _audit_http_methods_and_overrides(self, project_id: int, http_services: list[dict], log_fn):
+        seen_xfh_hosts: set[str] = set()
+        xfh_probe = "diag-host.spectre.invalid"
+        xfh_attr_re = re.compile(r'(?i)(?:href|src|action|content)\s*=\s*["\'][^"\']*' + re.escape(xfh_probe))
+
+        for svc in http_services[:10]:
+            url = svc["url"]
+            if self.http_engine.is_host_dead(url):
+                continue
+            host_k = (urllib.parse.urlparse(url).hostname or "").lower()
+            try:
+                r_opt = self.http_engine.request("OPTIONS", url, allow_redirects=False)
+                allow_hdr = (r_opt.headers.get("Allow") or r_opt.headers.get("Public") or "").upper()
+                allowed_set = {x.strip() for x in allow_hdr.split(",") if x.strip()}
+                risky = [m for m in ("PUT", "DELETE", "TRACE") if m in allowed_set]
+                if risky:
+                    self.db.upsert_finding(
+                        project_id, "Agent-2 (Method-Audit)", f"Unsafe HTTP Methods Advertised ({', '.join(risky)})",
+                        "HTTP Protocol Configuration", "Medium", 5.3, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N",
+                        "CWE-749", "A05:2021 - Security Misconfiguration", url,
+                        f"OPTIONS Allow Header: {allow_hdr}",
+                        "Veb-server root yo'lida xavfli HTTP metodlar (PUT/DELETE/TRACE) ruxsat etilgan sifatida e'lon qilingan.",
+                        "Veb-serverda keraksiz PUT, DELETE va TRACE metodlarini o'chiring.",
+                        confidence=QoD.HEADER_CONFIG,
+                    )
+            except Exception:
+                pass
+
+            if host_k and host_k not in seen_xfh_hosts and not self.http_engine.is_host_dead(url):
+                seen_xfh_hosts.add(host_k)
+                try:
+                    r_xfh = self.http_engine.request("GET", url, headers={"X-Forwarded-Host": xfh_probe}, allow_redirects=False)
+                    loc_h = (urllib.parse.urlparse(r_xfh.headers.get("Location", "")).hostname or "").lower()
+                    ctype_x = r_xfh.headers.get("Content-Type", "").lower()
+                    in_redir = r_xfh.status_code in (301, 302, 303, 307, 308) and loc_h == xfh_probe
+                    in_attr = r_xfh.status_code == 200 and "text/html" in ctype_x and bool(xfh_attr_re.search((r_xfh.text or "")[:65536]))
+                    if in_redir or in_attr:
+                        vec_desc = f"Location: {r_xfh.headers.get('Location', '')}" if in_redir else "HTML link attribute (href/src/action/content)"
+                        self.db.upsert_finding(
+                            project_id, "Agent-2 (Header-Verifier)", f"[CONFIRMED] Unvalidated X-Forwarded-Host Link/Redirect Generation ({host_k})",
+                            "Host Header / Cache Poisoning Risk", "Medium", 6.5, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N",
+                            "CWE-346", "A05:2021 - Security Misconfiguration", url,
+                            f"Sent X-Forwarded-Host: {xfh_probe} -> Reflected in {vec_desc} (HTTP {r_xfh.status_code})",
+                            "Ilova tekshirilmagan X-Forwarded-Host sarlavhasidan mutlaq havola yoki yo'naltirish manzili yasashda foydalanmoqda.",
+                            "Reverse-proxy da X-Forwarded-Host sarlavhasini qat'iy asosiy domen bilan qayta yozing va ALLOWED_HOSTS oq ro'yxatini yoqing.",
+                            confidence=QoD.PROTOCOL_VERIFIED,
+                        )
+                        log_fn(f"  [CONFIRMED XFH] {url} -> {vec_desc}")
+                except Exception:
+                    pass
+
+    def _audit_safe_differential_verifiers(self, project_id: int, endpoints: list[dict], log_fn):
+        redir_params = {"url", "redirect", "redirect_uri", "next", "return", "returnurl", "return_to", "goto", "dest", "destination", "continue"}
+        seen_auth_cache_hosts: set[str] = set()
+        seen_debug_hosts: set[tuple[str, str]] = set()
+
+        for ep in endpoints[:35]:
+            u = ep["url"]
+            if self.http_engine.is_host_dead(u):
+                continue
+            params = json.loads(ep.get("params_json") or "[]")
+            if not params:
+                continue
+            p_parsed = urllib.parse.urlparse(u)
+            host_k = (p_parsed.hostname or "").lower()
+
+            base_text = ""
+            base_loc = ""
+            try:
+                r_base = self.http_engine.request("GET", u, headers=self.role_a_headers or None, allow_redirects=False)
+                base_text = r_base.text or ""
+                self._inspect_verbose_debug_trace(project_id, u, host_k, r_base.status_code, base_text, seen_debug_hosts, log_fn)
+                if r_base.status_code >= 500:
+                    continue
+                base_loc = r_base.headers.get("Location", "")
+                base_ctype = r_base.headers.get("Content-Type", "").lower()
+                if self.role_a_headers and r_base.status_code == 200 and "application/json" in base_ctype and host_k not in seen_auth_cache_hosts:
+                    cc_hdr = r_base.headers.get("Cache-Control", "").lower()
+                    if "no-store" not in cc_hdr and "private" not in cc_hdr and len(base_text) > 25:
+                        seen_auth_cache_hosts.add(host_k)
+                        self.db.upsert_finding(
+                            project_id, "Agent-2 (Cache-Audit)", f"Authenticated API Response Missing 'Cache-Control: no-store' ({host_k})",
+                            "Cache Control Misconfiguration", "Low", 3.7, "CVSS:3.1/AV:N/AC:H/PR:L/UI:N/S:U/C:L/I:N/A:N",
+                            "CWE-524", "A05:2021 - Security Misconfiguration", u,
+                            f"Authenticated JSON 200 OK | Cache-Control: {r_base.headers.get('Cache-Control') or '(missing)'}",
+                            "Avtorizatsiyalangan JSON API javobida 'Cache-Control: no-store' ko'rsatilmagan.",
+                            "Maxfiy API javoblariga 'Cache-Control: no-store, private' sarlavhasini qo'shing.",
+                            confidence=QoD.HEADER_CONFIG,
+                        )
+            except Exception:
+                continue
+
+            for p_name in params[:3]:
+                qs = urllib.parse.parse_qs(p_parsed.query, keep_blank_values=True)
+                if p_name.lower() in redir_params:
+                    if (urllib.parse.urlparse(base_loc).hostname or "").lower() == "example.org":
+                        continue
+                    qs[p_name] = ["https://example.org/spectre_check"]
+                    test_u = urllib.parse.urlunparse(p_parsed._replace(query=urllib.parse.urlencode(qs, doseq=True)))
+                    try:
+                        r = self.http_engine.request("GET", test_u, headers=self.role_a_headers or None, allow_redirects=False)
+                        loc = r.headers.get("Location", "")
+                        if r.status_code in (301, 302, 303, 307, 308) and (urllib.parse.urlparse(loc).hostname or "").lower() == "example.org":
+                            self.db.upsert_finding(
+                                project_id, "Agent-2 (Differential-Verifier)", f"[CONFIRMED] Verified Open Redirect via '{p_name}' Parameter",
+                                "Open Redirect (Validated PoC)", "Medium", 6.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+                                "CWE-601", "A01:2021 - Broken Access Control", u,
+                                f"Parameter: {p_name} -> HTTP {r.status_code} Location: {loc} (Baseline status: {r_base.status_code})",
+                                f"'{p_name}' parametri tashqi domenga tekshiruvsiz yo'naltirishi kalibratsiya bilan tasdiqlandi.",
+                                "Yo'naltirish parametrlarini qat'iy ichki yo'llar oq ro'yxati bilan cheklang.",
+                                confidence=QoD.ACTIVE_VERIFIED,
+                            )
+                            log_fn(f"  [CONFIRMED REDIRECT] {u} ({p_name}) -> {loc}")
+                    except Exception:
+                        pass
+                else:
+                    self._verify_param_output_encoding(project_id, u, p_parsed, qs, p_name, base_text, log_fn)
+
+    def _verify_param_output_encoding(self, project_id: int, u: str, p_parsed, qs: dict, p_name: str, base_text: str, log_fn):
+        canary = "spectrecheck9182"
+        diag_marker = 'sp7x"<>'
+        if canary in base_text:
+            return
+        qs_c = dict(qs)
+        qs_c[p_name] = [canary]
+        test_u = urllib.parse.urlunparse(p_parsed._replace(query=urllib.parse.urlencode(qs_c, doseq=True)))
+        try:
+            r = self.http_engine.request("GET", test_u, headers=self.role_a_headers or None, allow_redirects=False)
+            if r.status_code != 200 or "text/html" not in r.headers.get("Content-Type", "").lower() or canary not in r.text:
+                return
+            in_script_ctx = bool(re.search(r"(?is)<script[^>]*>[^<]*" + re.escape(canary), r.text))
+            qs_d = dict(qs)
+            qs_d[p_name] = [diag_marker]
+            test_diag_u = urllib.parse.urlunparse(p_parsed._replace(query=urllib.parse.urlencode(qs_d, doseq=True)))
+            r_diag = self.http_engine.request("GET", test_diag_u, headers=self.role_a_headers or None, allow_redirects=False)
+            if r_diag.status_code == 200 and diag_marker in r_diag.text and diag_marker not in base_text:
+                ctx_lbl = "inline <script> context" if in_script_ctx else "text/html body"
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (Differential-Verifier)", f"[CONFIRMED] Unencoded HTML Output Reflection via '{p_name}' Parameter",
+                    "Output Encoding / XSS Verification", "High", 7.2, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+                    "CWE-79", "A03:2021 - Injection", u,
+                    f"Diagnostic marker '{diag_marker}' reflected unencoded in {ctx_lbl} via '{p_name}'.",
+                    f"'{p_name}' parametriga berilgan HTML ajratuvchi belgilar entity-encoding qilinmasdan ({ctx_lbl}) qaytarilmoqda.",
+                    "Barcha chiqish nuqtalarida kontekstli HTML/JS encoding qo'llang va qat'iy CSP o'rnating.",
+                    confidence=QoD.ACTIVE_VERIFIED,
+                )
+                log_fn(f"  [CONFIRMED UNENCODED REFLECTION] {u} ({p_name}) in {ctx_lbl}")
+            elif in_script_ctx:
+                self.db.upsert_finding(
+                    project_id, "Agent-2 (Differential-Verifier)", f"[CONFIRMED] Parameter Reflection Inside Inline <script> Block ('{p_name}')",
+                    "Script Context Reflection", "Medium", 6.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N",
+                    "CWE-79", "A03:2021 - Injection", u,
+                    f"Canary '{canary}' reflected inside inline <script> block via '{p_name}' (HTML encoding alone does not neutralize JS string context).",
+                    f"'{p_name}' parametri to'g'ridan-to'g'ri <script> tegi ichida aks etmoqda.",
+                    "Foydalanuvchi ma'lumotlarini inline <script> ichiga joylashtirmang; `JSON.stringify` yoki `data-*` atributlaridan foydalaning.",
+                    confidence=QoD.PROTOCOL_VERIFIED,
+                )
+        except Exception:
+            pass
+
+    def _audit_multi_role_access_control(self, project_id: int, endpoints: list[dict], log_fn):
+        if not self.role_a_headers:
+            return
+        api_cands = [
+            e for e in endpoints
+            if e.get("method", "GET") == "GET"
+            and (e.get("category") in ("api_endpoint", "high_value_endpoint") or "IDOR_Candidate" in (e.get("risk_tags_json") or ""))
+        ][:16]
+        if not api_cands:
+            return
+        log_fn(f"[Agent-2 -> Multi-Role Authz Matrix] {len(api_cands)} ta API/IDOR route da avtorizatsiya matritsasi solishtirilmoqda...")
+        err_markers = ('"unauthorized"', '"unauthenticated"', '"forbidden"', '"access denied"', '"error":true', '"status":401', '"status":403')
+        public_ignore = ("/health", "/ping", "/version", "/config", "/public", "/openapi", "/swagger", "/i18n", "/locale")
+
+        for ep in api_cands:
+            u = ep["url"].replace("{param}", "1")
+            if any(pi in u.lower() for pi in public_ignore) or self.http_engine.is_host_dead(u):
+                continue
+            try:
+                r_a = self.http_engine.request("GET", u, headers=self.role_a_headers, allow_redirects=False)
+                if r_a.status_code != 200 or "application/json" not in r_a.headers.get("Content-Type", "").lower() or len(r_a.text) < 25:
+                    continue
+                if any(em in r_a.text.lower() for em in err_markers):
+                    continue
+                obj_a = r_a.json()
+                keys_a = sorted(obj_a.keys()) if isinstance(obj_a, dict) else ["_list"]
+
+                r_guest = self.http_engine.request("GET", u, headers={}, allow_redirects=False)
+                if r_guest.status_code == 200 and "application/json" in r_guest.headers.get("Content-Type", "").lower():
+                    if abs(len(r_guest.text) - len(r_a.text)) < 40 and not any(em in r_guest.text.lower() for em in err_markers):
+                        if any(priv_k in u.lower() for priv_k in ("/admin", "/internal", "/users", "/account", "/orders", "/profile", "/me")):
+                            self.db.upsert_finding(
+                                project_id, "Agent-2 (Authz-Matrix)", f"[CONFIRMED] Unauthenticated Access to Sensitive API Route ({u})",
+                                "Missing Function-Level Access Control", "High", 8.2, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+                                "CWE-306", "A01:2021 - Broken Access Control", u,
+                                f"Role-A HTTP 200 ({len(r_a.text)}B, keys={keys_a[:6]}) == Guest HTTP 200 ({len(r_guest.text)}B)",
+                                "Sezgir API yo'li avtorizatsiya sarlavhasisiz (Guest) ham Role-A bilan bir xil JSON ma'lumot qaytarmoqda.",
+                                "Ushbu route ustiga autentifikatsiya va rol tekshiruvi (RBAC middleware) o'rnating.",
+                                confidence=QoD.ACTIVE_VERIFIED,
+                            )
+                            log_fn(f"  [CONFIRMED AUTHZ BYPASS] {u} -> Guest == Role-A (HTTP 200 JSON)")
+                            continue
+
+                if self.role_b_headers and r_guest.status_code in (401, 403):
+                    r_b = self.http_engine.request("GET", u, headers=self.role_b_headers, allow_redirects=False)
+                    if r_b.status_code == 200 and "application/json" in r_b.headers.get("Content-Type", "").lower() and not any(em in r_b.text.lower() for em in err_markers):
+                        obj_b = r_b.json()
+                        keys_b = sorted(obj_b.keys()) if isinstance(obj_b, dict) else ["_list"]
+                        if keys_a == keys_b and ("IDOR_Candidate" in (ep.get("risk_tags_json") or "") or any(ch.isdigit() for ch in urllib.parse.urlparse(u).path)):
+                            self.db.upsert_finding(
+                                project_id, "Agent-2 (BOLA-Matrix)", f"[CONFIRMED] Cross-Role BOLA / IDOR Data Exposure ({u})",
+                                "Broken Object Level Authorization (BOLA)", "High", 8.6, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+                                "CWE-639", "A01:2021 - Broken Access Control", u,
+                                f"Guest={r_guest.status_code} | Role-A=200 ({len(r_a.text)}B) | Role-B=200 ({len(r_b.text)}B, keys={keys_b[:6]})",
+                                "Guest uchun yopiq (401/403) bo'lgan obyekt endpointi ikkinchi foydalanuvchi (Role-B) sessiyasi orqali ham bir xil JSON strukturani qaytarmoqda.",
+                                "Backendda obyekt egasini joriy foydalanuvchi identifikatori bilan qat'iy solishtiring.",
+                                confidence=QoD.ACTIVE_VERIFIED,
+                            )
+                            log_fn(f"  [CONFIRMED BOLA] {u} -> Guest {r_guest.status_code}, lekin Role-B 200 JSON oldi!")
+            except Exception:
+                pass
+
+    def _run_cli_vuln_scanners(self, project_id: int, bundle: dict, log_fn, enable_cli: bool = True):
+        if not enable_cli:
+            return
+        env = os.environ.copy()
+        home_bins = f"{Path.home() / 'go' / 'bin'}:{Path.home() / '.local' / 'bin'}"
+        env["PATH"] = f"{home_bins}:/usr/local/bin:/usr/bin:" + env.get("PATH", "")
+        nuc_bin = shutil.which("nuclei", path=env["PATH"])
+        svcs = [
+            s["url"] for s in bundle.get("http_services", [])
+            if int(s.get("status_code") or 0) in (200, 401, 403) and not self.http_engine.is_host_dead(s["url"])
+            and urllib.parse.urlparse(s["url"]).hostname not in ("127.0.0.1", "localhost")
+        ][:6]
+        if nuc_bin and svcs:
+            nuc_file = f"/tmp/spectre_v13_nuclei_{project_id}.txt"
+            Path(nuc_file).write_text("\n".join(svcs) + "\n", encoding="utf-8")
+            log_fn(f"[Agent-2 -> Nuclei Audit] {len(svcs)} ta faol veb-servisda miskonfiguratsiya va CVE shablonlari tekshirilmoqda...")
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [nuc_bin, "-l", nuc_file, "-tags", "exposure,misconfig,panel,token", "-severity", "low,medium,high,critical", "-silent", "-jsonl", "-timeout", "4", "-c", "20"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                    start_new_session=True,
+                )
+                nuc_out, _ = proc.communicate(timeout=45)
+                for nl in (nuc_out or "").splitlines():
+                    if nl.strip().startswith("{"):
+                        nobj = json.loads(nl.strip())
+                        t_id = nobj.get("template-id", "nuclei-hit")
+                        info = nobj.get("info", {})
+                        n_name = info.get("name", t_id)
+                        n_sev = str(info.get("severity", "medium")).capitalize()
+                        matched_at = nobj.get("matched-at", svcs[0])
+                        cvss_map = {"Critical": 9.3, "High": 8.1, "Medium": 6.1, "Low": 3.7}
+                        if n_sev in cvss_map:
+                            self.db.upsert_finding(
+                                project_id, "Agent-2 (Nuclei)", f"[CONFIRMED] Nuclei: {n_name} ({t_id})",
+                                "Nuclei Template Verification", n_sev, cvss_map[n_sev], "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N",
+                                "CWE-200", "A05:2021 - Security Misconfiguration", matched_at,
+                                f"Template: {t_id} | Matched: {matched_at}",
+                                info.get("description") or f"Nuclei '{t_id}' shabloni bo'yicha zaiflik tasdiqlandi.",
+                                info.get("remediation") or "Nuclei tavsiyasiga asosan konfiguratsiya kamchiligini bartaraf eting.",
+                                confidence=QoD.ACTIVE_VERIFIED,
+                            )
+                            log_fn(f"  [NUCLEI HIT] [{n_sev}] {n_name} -> {matched_at}")
+                self.db.log_task(project_id, "SPECTRE-Agent2", "nuclei", "COMPLETED", f"nuclei ({len(svcs)} targets)", "Completed active template verification")
+            except subprocess.TimeoutExpired:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception:
+                        pass
+            except Exception:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                    except Exception:
+                        pass
+
+    def run_assessment(self, project_id: int, log_fn, enable_cli: bool = True):
+        bundle = self.db.get_project_bundle(project_id)
+        proj = bundle.get("project", {})
+        if not proj:
+            log_fn("[ERR] Loyiha topilmadi.")
+            return
+        self.http_engine.reset()
+        self.db.update_project_status(project_id, "RUNNING_VULN_AUDIT")
+
+        kb = ScanContextKB(project_id, str(proj.get("primary_target", "")))
+        kb.hydrate_from_bundle(bundle, has_auth_a=bool(self.role_a_headers), has_auth_b=bool(self.role_b_headers))
+
+        log_fn(f"═══ 2-SUPERAGENT (SPECTRE v3.0): KB-GATED CVE, POSTURE & BOLA AUDIT ({proj['name']}) ═══")
+        http_svcs = bundle.get("http_services", [])
+        ports = bundle.get("ports", [])
+        eps = bundle.get("endpoints", [])
+        js_list = bundle.get("js_assets", [])
+
+        orch = PhaseOrchestrator(self.db, project_id, kb, log_fn=log_fn)
+        orch.register("nvt_http_headers_cors", ScanPhase.ACT_GATHER_INFO, self._audit_http_services, project_id, http_svcs, log_fn, require_keys=["Services/www"])
+        orch.register("nvt_tls_cache_posture", ScanPhase.ACT_GATHER_INFO, self._audit_tls_and_cache_posture, project_id, http_svcs, log_fn, require_keys=["Services/www"])
+        orch.register(
+            "nvt_network_ports",
+            ScanPhase.ACT_GATHER_INFO,
+            self._audit_open_ports,
+            project_id,
+            ports,
+            log_fn,
+            bundle.get("domains", []),
+            require_any_keys=["Ports/tcp", "Ports/udp"],
+        )
+        orch.register(
+            "nvt_semantic_cve_engine",
+            ScanPhase.ACT_GATHER_INFO,
+            self._audit_version_cve_advisories,
+            project_id,
+            http_svcs,
+            ports,
+            log_fn,
+            bundle.get("domains", []),
+            kb,
+            require_any_keys=["Services/www", "Ports/tcp", "Ports/udp", "Tech/detected"],
+        )
+        orch.register("nvt_endpoints_js_sinks", ScanPhase.ACT_GATHER_INFO, self._audit_endpoints_and_js, project_id, eps, js_list, log_fn, require_any_keys=["Endpoints/all", "JS/assets"])
+        if proj.get("source_code_path"):
+            orch.register("nvt_whitebox_sast", ScanPhase.ACT_GATHER_INFO, self._run_sast_scan, project_id, proj["source_code_path"], log_fn, require_keys=["Source/local_path"])
+
+        # Phase ACT_VERIFY runs strictly AFTER all ACT_GATHER_INFO plugins finish populating KB!
+        orch.register("nvt_http_methods", ScanPhase.ACT_VERIFY, self._audit_http_methods_and_overrides, project_id, http_svcs, log_fn, require_keys=["Services/www"])
+        orch.register("nvt_multi_role_bola", ScanPhase.ACT_VERIFY, self._audit_multi_role_access_control, project_id, eps, log_fn, require_keys=["Auth/role_a", "Endpoints/api"])
+        orch.register("nvt_differential_verifier", ScanPhase.ACT_VERIFY, self._audit_safe_differential_verifiers, project_id, eps, log_fn, require_keys=["Endpoints/parameterized"])
+        orch.register("nvt_cli_scanners", ScanPhase.ACT_VERIFY, self._run_cli_vuln_scanners, project_id, bundle, log_fn, enable_cli=enable_cli, require_keys=["Services/www"])
+        orch.execute_all()
+
+        smap_dir = Path(__file__).resolve().parent.parent / "workspaces" / "sourcemaps" / f"project_{project_id}"
+        if smap_dir.is_dir() and any(smap_dir.rglob("*")):
+            log_fn(f"  [SOURCEMAP->SAST] 1-SuperAgent tiklagan asl manba kodlari ({smap_dir.name}) White-Box SAST orqali tekshirilmoqda...")
+            self._run_sast_scan(project_id, str(smap_dir), log_fn)
+
+        cpe_cnt = len(kb.get_facts("CPE/inventory"))
+        log_fn(f"  [KB-GATEKEEPER] Executed: {kb.executed_plugins} | Skipped (0 ms): {kb.skipped_plugins} | CPE 2.3 Inventory: {cpe_cnt}")
+        self.db.update_project_status(project_id, "VULN_AUDIT_COMPLETED")
+        log_fn("═══ 2-SUPERAGENT: ZAIFLIKLAR VA AVTORIZATSIYA TAHLILI YAKUNLANDI ═══")
+
+
+
