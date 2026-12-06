@@ -1,0 +1,23 @@
+Package: spectre
+Version: 10.1.0
+Architecture: amd64
+Maintainer: AmaQi701 <67887617+AmaQi701@users.noreply.github.com>
+Depends: python3, python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-gdkpixbuf-2.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, python3-requests, python3-yaml, python3-dnspython, python3-bs4, libssl3t64 | libssl3 | libssl1.1
+Recommends: nmap, whois, bind9-dnsutils | dnsutils
+Suggests: g++, rustc, golang-go, libssl-dev
+Conflicts: spectre-recon (<= 10.1.0)
+Replaces: spectre-recon (<= 10.1.0)
+Provides: spectre-recon
+Filename: pool/main/s/spectre/spectre_10.1.0_amd64.deb
+Size: 31229632
+MD5sum: 41cfa020d45629ca11d58352ebe4ba6f
+SHA1: a4308b90639a2f21bf24dce8e88258cafcb74f67
+SHA256: 1d87024cff0af91969b9be5b1a4e0280d9531884d2573666173b8f3cfd20c2db
+Section: security
+Priority: optional
+Homepage: https://github.com/AmaQi701/spectre-recon
+Description: SPECTRE Polyglot C++17/Rust/Go/Python ASM & Offline Threat Intelligence Studio
+ Native Linux WebKit2/GTK3 & Headless CLI platform with C++17, Rust FFI & Go Goroutine kernels (ABI 1000),
+ 2011 declarative NVTs, 314k+ Offline Threat Intel DB (CISA KEV, EPSS, OSV, IEEE OUI, PSL, Favicon MMH3),
+ 402k+ MIT SecLists discovery wordlists, 64 socket verifiers, 6-lang SAST, and 7-Framework Compliance.
+

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_BASE="https://raw.githubusercontent.com/AmaQi701/spectre-recon/apt-repo"
+KEYRING_PATH="/usr/share/keyrings/spectre-archive-keyring.gpg"
+LIST_PATH="/etc/apt/sources.list.d/spectre.list"
+
+if [ "$(id -u)" -ne 0 ]; then
+    SUDO="sudo"
+else
+    SUDO=""
+fi
+
+EXPECTED_FPR="857C548B09816E8F5805738FEB5AECA2606308DF"
+if ! command -v gpg >/dev/null 2>&1; then
+    echo "[!] gpg is required to verify the APT archive keyring." >&2
+    exit 1
+fi
+HOST_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+echo "[*] Installing SPECTRE RSA-4096 APT Archive Keyring..."
+${SUDO} mkdir -p /usr/share/keyrings /etc/apt/sources.list.d
+TMP_KEY="$(mktemp /tmp/spectre_keyring.XXXXXX)"
+if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "${REPO_BASE}/spectre-archive-keyring.gpg" -o "${TMP_KEY}"
+elif command -v wget >/dev/null 2>&1; then
+    wget -qO "${TMP_KEY}" "${REPO_BASE}/spectre-archive-keyring.gpg"
+else
+    echo "[!] curl or wget is required." >&2
+    exit 1
+fi
+ACTUAL_FPR="$(gpg --batch --with-colons --import-options show-only --import "${TMP_KEY}" 2>/dev/null | awk -F: '/^fpr:/ {print $10; exit}')"
+if [ "${ACTUAL_FPR}" != "${EXPECTED_FPR}" ]; then
+    echo "[!] GPG fingerprint mismatch! Expected ${EXPECTED_FPR}, got ${ACTUAL_FPR}" >&2
+    exit 1
+fi
+${SUDO} cp "${TMP_KEY}" "${KEYRING_PATH}"
+${SUDO} chmod 0644 "${KEYRING_PATH}"
+
+echo "[*] Configuring APT repository for Ubuntu / Kali Linux / Parrot OS / Debian..."
+echo "deb [arch=${HOST_ARCH} signed-by=${KEYRING_PATH}] ${REPO_BASE} stable main" | ${SUDO} tee "${LIST_PATH}" >/dev/null
+
+echo "[*] Updating APT index and installing spectre..."
+${SUDO} apt-get update -o Dir::Etc::sourcelist="sources.list.d/spectre.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" || ${SUDO} apt-get update
+${SUDO} apt-get install -y spectre
+echo "[+] SPECTRE installed! Launch GUI with: spectre   |   CLI with: spectre-cli --help"
