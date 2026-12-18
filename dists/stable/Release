@@ -1,0 +1,23 @@
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Fri, 18 Dec 2026 23:08:31 +0000
+Label: SPECTRE
+Origin: SPECTRE
+Suite: stable
+MD5Sum:
+ 4a4f4628f156280487d9a72bf0cbb1b4             1543 main/binary-amd64/Packages
+ 2b9a9cd322136580e9c9ba879f6cbc55             1027 main/binary-amd64/Packages.gz
+ bc6b3a7e61a00a67aaea22919ef57452               83 main/binary-amd64/Release
+SHA1:
+ 2e654aef13b415916f5a77889e2fe45a63ef1efb             1543 main/binary-amd64/Packages
+ 6e46b501f3fa26cdd3d660d35ddf3717b1cd1e95             1027 main/binary-amd64/Packages.gz
+ 175b47643104378072a5b7656b90366682b23884               83 main/binary-amd64/Release
+SHA256:
+ b4f3cdce22542c7fee53f341263cf49ebd4210910c5a53b7ea9b0cde321e8a8a             1543 main/binary-amd64/Packages
+ 7def274476c3983147abe046954e510158045fd50ce52af339ef055f2e86bac3             1027 main/binary-amd64/Packages.gz
+ 23a3e411e09fd62a3cc448522deafd3caf49d8b912fe16626697678216563ec8               83 main/binary-amd64/Release
+SHA512:
+ f53c3373908e127dbbc994f759057fb9e43981bcd8838ee337fe0d621da59904aa785089315efa75c84f43df8ee0145bcab610f1f951171300b95f174d34ddef             1543 main/binary-amd64/Packages
+ 96f8e77eb036585f6d612f417d60a45e3108f5e99f8bce982b8f6b45c892f06a5e2778de12664134211febd13f47e225aabaad4ce585485fd7bd3e011d7ee1e4             1027 main/binary-amd64/Packages.gz
+ f4e201dc96f5fecee3ac88693df4310fc54090e6fe5355f52d5e0fcae36dd444fc8422a41b6ae7e94affc6456af7808e0ef2dac3ae808563bad9ed33428d5bc8               83 main/binary-amd64/Release
